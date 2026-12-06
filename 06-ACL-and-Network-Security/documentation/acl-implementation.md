@@ -13,12 +13,16 @@ The objective is to:
 - Restrict direct access to the server and management VLANs.
 - Preserve DHCP relay traffic.
 - Allow other traffic not explicitly denied by the ACL rules.
+- Secure switch management access through SSH.
+- Restrict remote switch administration to authorized IT network clients.
 
 ## 2. Network Environment
 
 | Component | Configuration |
 |---|---|
 | Core switch | HT-SW-CORE01 |
+| Access switch 1 | HT-SW-ACC01 |
+| Access switch 2 | HT-SW-ACC02 |
 | VLAN 10 | IT – 192.168.10.0/27 |
 | VLAN 20 | ADMIN – 192.168.20.0/27 |
 | VLAN 30 | OPERATIONS – 192.168.30.0/26 |
@@ -26,6 +30,16 @@ The objective is to:
 | VLAN 99 | MANAGEMENT – 192.168.99.0/27 |
 | DNS server | HT-DC01 – 192.168.40.10 |
 | Application server | HT-APP01 – 192.168.40.12 |
+
+### 2.1 Management IP Addressing
+
+| Device | Management IP | VLAN |
+|---|---|---|
+| HT-SW-CORE01 | 192.168.99.1 | 99 |
+| HT-SW-ACC01 | 192.168.99.11 | 99 |
+| HT-SW-ACC02 | 192.168.99.12 | 99 |
+
+The access switches use `192.168.99.1` as their default gateway.
 
 ## 3. Security Policy
 
@@ -35,8 +49,11 @@ The ACLs are configured inbound on the corresponding VLAN interfaces (SVIs).
 |---|---|---|
 | VLAN 20 – ADMIN | DNS, HTTP, HTTPS | VLAN 10, 30, 40 and 99 |
 | VLAN 30 – OPERATIONS | DNS, HTTP, HTTPS | VLAN 10, 20, 40 and 99 |
+| VLAN 10 – IT | Internal network access | No restrictions defined by this policy |
 
-DHCP relay traffic is also explicitly permitted.
+DHCP relay traffic is explicitly considered in the ACL configuration.
+
+VLAN 99 is designated for infrastructure management. Remote switch administration is restricted through VTY access controls.
 
 ## 4. ACL Configuration
 
@@ -94,7 +111,6 @@ interface vlan 30
  ip access-group ACL_VLAN30_IN in
 ```
 
-
 ### 4.3 VLAN 10 – IT
 
 ACL name: `ACL_VLAN10_IN`
@@ -114,75 +130,306 @@ interface vlan 10
 
 VLAN 10 is the IT network and has unrestricted access to the other internal VLANs, including ADMIN, OPERATIONS, SERVERS and MANAGEMENT, according to the implemented policy.
 
-## 5. Validation Results
+**DHCP troubleshooting:** DHCP clients in VLAN10 initially received APIPA addresses. The investigation identified the DHCP client traffic (UDP bootpc/bootps) as requiring explicit consideration in the ACL. After adding the DHCP permit entry, PC0 and PC3 obtained valid DHCP leases.
 
-### 5.1 VLAN 20 – ADMIN
+### 4.4 ACL Behavior Notes
 
-Tests performed:
-- Gateway connectivity: successful.
-- Communication with VLAN 10: blocked.
-- Communication with VLAN 30: blocked.
-- Direct ICMP access to server VLAN: blocked.
-- DNS resolution of the application server: successful.
-- HTTP access to HT-APP01: successful.
+The `established` TCP keyword matches TCP packets with the ACK or RST flag set. It does not provide stateful firewall inspection.
 
-### 5.2 VLAN 30 – OPERATIONS
+The ICMP `echo-reply` permit entry allows replies to echo requests initiated from VLAN10.
 
-Tests performed:
-- Gateway connectivity: successful.
-- Communication with VLAN 10: blocked.
-- Communication with VLAN 20: blocked.
-- Direct ICMP access to server VLAN: blocked.
-- DNS resolution of the application server: successful.
-- HTTP access to HT-APP01: successful.
+These entries support communication initiated by IT clients without generally allowing new connections from VLAN20 or VLAN30 toward VLAN10.
 
-### 5.3 ACL Counters
+## 5. Management Network and SSH Hardening
 
-The `show access-lists` command confirmed matching traffic on both ACLs.
+### 5.1 Management IP Addressing
 
-| ACL rule | VLAN 20 matches | VLAN 30 matches |
-|---|---:|---:|
-| DNS UDP | 2 | 2 |
-| HTTP TCP/80 | 5 | 5 |
-| Deny VLAN 10 | 4 | 4 |
-| Deny other user VLAN | 4 | 4 |
-| Deny VLAN 40 | 8 | 8 |
-| Final permit | 4 | 4 |
+The management network uses VLAN 99.
 
-The HTTPS rules have not yet been validated.
+| Device | Management IP |
+|---|---|
+| HT-SW-CORE01 | 192.168.99.1/27 |
+| HT-SW-ACC01 | 192.168.99.11/27 |
+| HT-SW-ACC02 | 192.168.99.12/27 |
 
-## 6. Verification Commands
+Management connectivity between the core and access switches was validated successfully.
+
+### 5.2 SSH Configuration
+
+SSH remote management was configured on all three switches.
+
+| Parameter | Configuration |
+|---|---|
+| Domain | helmet.local |
+| Local user | netadmin |
+| SSH version | 2 |
+| RSA key size | 1024 bits |
+| Authentication timeout | 60 seconds |
+| Authentication retries | 3 |
+| VTY authentication | Local |
+| Remote access protocol | SSH only |
+| VTY access restriction | ACL 10 |
+
+Standard ACL 10 restricts SSH access to the IT subnet:
 
 ```cisco
+access-list 10 permit 192.168.10.0 0.0.0.31
+```
+
+Telnet access is disabled on the VTY lines.
+
+### 5.3 SSH Verification
+
+The following commands were used to verify SSH configuration:
+
+```cisco
+show ip ssh
 show access-lists
-show ip interface vlan 20
-show ip interface vlan 30
 show running-config
 ```
 
-These commands are used to verify ACL definitions, match counters, and inbound ACL assignments.
+Results:
 
-## 7. Pending Activities
+- SSH version 2 is enabled on the core and access switches.
+- Authentication timeout is 60 seconds.
+- Authentication retries are limited to 3.
+- ACL 10 permits the IT subnet.
+- VTY lines 0–15 require local authentication.
+- VTY lines accept SSH connections only.
 
-The following tasks remain pending before completing Stage 6:
+### 5.4 Management Network Access Control Validation
 
-- Verify management VLAN restrictions.
-- Perform final end-to-end security tests.
-- Save and document the final configuration.
+SSH access to the management network was tested from three user segments.
 
+| Source | Destination | Test | Result |
+|---|---|---|---|
+| PC3 – VLAN10 (IT) | HT-SW-CORE01 – 192.168.99.1 | SSH login | Successful, privilege level 15 |
+| PC4 – VLAN20 (ADMIN) | HT-SW-CORE01 – 192.168.99.1 | Ping and SSH | Blocked |
+| VLAN30 – OPERATIONS | HT-SW-CORE01 – 192.168.99.1 | Ping and SSH | Blocked |
 
-## 8. Current Status
+ACL match counters confirmed that traffic from VLAN20 and VLAN30 matched their respective deny entries.
 
-**Status: In progress**
+| ACL | Deny rule | Initial matches | Final matches |
+|---|---|---:|---:|
+| ACL_VLAN20_IN | VLAN20 to VLAN99 | 28 | 32 |
+| ACL_VLAN30_IN | VLAN30 to VLAN99 | 16 | 20 |
 
-Extended ACLs have been implemented on VLAN 10, VLAN 20 and VLAN 30.
+The results confirm that management access is restricted to the IT subnet, while administrative traffic originating from VLAN20 and VLAN30 is denied.
 
-Validation confirms:
+### 5.5 SSH Authentication and Authorization Tests
 
-- VLAN 10 IT clients have unrestricted outbound access according to the implemented policy.
-- VLAN 20 ADMIN and VLAN 30 OPERATIONS are restricted from initiating direct communication with other user VLANs and protected internal networks.
-- DNS resolution and HTTP/HTTPS access to HT-APP01 work from VLAN 20 and VLAN 30.
-- DHCP address assignment was validated after correcting the missing DHCP permit rule in ACL_VLAN10_IN.
-- IT clients can initiate communication toward ADMIN and OPERATIONS, while unsolicited communication in the reverse direction remains restricted.
+SSH connectivity was tested from PC3, located in VLAN 10 (IT), to all three switches.
 
-Management VLAN restrictions and final end-to-end security testing remain pending.
+| Source | Destination | SSH result | Privilege |
+|---|---|---|---|
+| PC3 - VLAN 10 | HT-SW-CORE01 - 192.168.99.1 | Successful | Level 15 |
+| PC3 - VLAN 10 | HT-SW-ACC01 - 192.168.99.11 | Successful | Level 15 |
+| PC3 - VLAN 10 | HT-SW-ACC02 - 192.168.99.12 | Successful | Level 15 |
+
+The tests confirmed successful local authentication and administrative privilege assignment.
+
+## 6. ACL Validation Results
+
+### 6.1 VLAN10 - IT
+
+- DHCP traffic is explicitly permitted.
+- IT subnet has unrestricted IP access according to the current ACL policy.
+- DHCP permit entry registered 6 matches in the recorded validation output.
+- General IP permit entry registered 642 matches in the latest recorded validation output.
+
+Match counters are cumulative and may change as additional traffic is processed. They represent snapshots from the validation sessions, not fixed configuration values.
+
+### 6.2 VLAN20 - ADMIN
+
+- DHCP permitted.
+- DNS access to HT-DC01 permitted.
+- HTTP and HTTPS access to HT-APP01 permitted.
+- Direct access to VLAN10, VLAN30, VLAN40 and VLAN99 denied.
+- Return ICMP echo-reply and established TCP traffic toward VLAN10 permitted.
+- Access to the core management address was blocked.
+
+### 6.3 VLAN30 - OPERATIONS
+
+- DHCP permitted.
+- DNS access to HT-DC01 permitted.
+- HTTP and HTTPS access to HT-APP01 permitted.
+- Direct access to VLAN10, VLAN20, VLAN40 and VLAN99 denied.
+- Return ICMP echo-reply and established TCP traffic toward VLAN10 permitted.
+- Access to the core management address was blocked.
+
+### 6.4 ACL Verification
+
+The following command confirmed the ACL entries and their match counters:
+
+```cisco
+show access-lists
+```
+
+The final verification on HT-SW-CORE01 confirmed the presence of:
+
+- `ACL_VLAN10_IN`
+- `ACL_VLAN20_IN`
+- `ACL_VLAN30_IN`
+- Standard ACL `10`
+
+The unused typo ACL `ACL_VALN30_IN` no longer appeared in the output.
+
+## 7. Final Switch Security Audit
+
+### 7.1 Core Switch - HT-SW-CORE01
+
+| Parameter | Configuration | Status |
+|---|---|---|
+| Management VLAN | VLAN 99 | Verified |
+| Management IP | 192.168.99.1/27 | Verified |
+| VLAN interfaces | VLAN 10, 20, 30, 40, 99 | UP/UP |
+| Uplink Fa0/1 | Trunk to HT-SW-ACC01 | Verified |
+| Uplink Fa0/2 | Trunk to HT-SW-ACC02 | Verified |
+| Trunk encapsulation | 802.1Q | Verified |
+| Allowed VLANs | 10, 20, 30, 40, 99 | Verified |
+| SSH version | 2 | Verified |
+| Authentication timeout | 60 seconds | Verified |
+| Authentication retries | 3 | Verified |
+| VTY authentication | Local | Verified |
+| Remote access | SSH only | Verified |
+| VTY access restriction | ACL 10 | Verified |
+
+### 7.2 Access Switch - HT-SW-ACC01
+
+| Parameter | Configuration | Status |
+|---|---|---|
+| Management VLAN | VLAN 99 | Verified |
+| Management IP | 192.168.99.11/27 | Verified |
+| Default gateway | 192.168.99.1 | Verified |
+| Management SVI | UP/UP | Verified |
+| Uplink | Fa0/24 | Verified |
+| Trunk encapsulation | 802.1Q | Verified |
+| Allowed VLANs | 10, 20, 30, 40, 99 | Verified |
+| SSH version | 2 | Verified |
+| Authentication timeout | 60 seconds | Verified |
+| Authentication retries | 3 | Verified |
+| VTY authentication | Local | Verified |
+| Remote access | SSH only | Verified |
+| VTY access restriction | ACL 10 | Verified |
+
+Access port assignments:
+
+- Fa0/1-Fa0/2: VLAN 10 - IT
+- Fa0/3-Fa0/4: VLAN 20 - ADMIN
+- Fa0/24: Trunk to HT-SW-CORE01
+
+### 7.3 Access Switch - HT-SW-ACC02
+
+| Parameter | Configuration | Status |
+|---|---|---|
+| Management VLAN | VLAN 99 | Verified |
+| Management IP | 192.168.99.12/27 | Verified |
+| Default gateway | 192.168.99.1 | Verified |
+| Management SVI | UP/UP | Verified |
+| Uplink | Fa0/24 | Verified |
+| Trunk encapsulation | 802.1Q | Verified |
+| Allowed VLANs | 10, 20, 30, 40, 99 | Verified |
+| SSH version | 2 | Verified |
+| Authentication timeout | 60 seconds | Verified |
+| Authentication retries | 3 | Verified |
+| VTY authentication | Local | Verified |
+| Remote access | SSH only | Verified |
+| VTY access restriction | ACL 10 | Verified |
+
+Access port assignments:
+
+- Fa0/1-Fa0/2: VLAN 30 - OPERATIONS
+- Fa0/3-Fa0/5: VLAN 40 - SERVERS
+- Fa0/24: Trunk to HT-SW-CORE01
+
+### 7.4 Trunk Validation
+
+The core switch trunk interfaces Fa0/1 and Fa0/2 were verified as operational.
+
+Both trunks use 802.1Q encapsulation and allow VLANs 10, 20, 30, 40 and 99.
+
+The access switch uplinks on Fa0/24 were also verified as trunking.
+
+The trunk description on HT-SW-ACC02 Fa0/24 was corrected to identify its connection to the core switch.
+
+### 7.5 Configuration Cleanup
+
+The unused ACL `ACL_VALN30_IN` was removed from HT-SW-CORE01 because it was not applied to any interface.
+
+The removal was verified with:
+
+```cisco
+show access-lists
+```
+
+The final output showed only the active extended ACLs and standard ACL 10.
+
+The updated core configuration was saved successfully:
+
+```cisco
+copy running-config startup-config
+```
+
+The switch returned:
+
+```text
+Building configuration...
+[OK]
+```
+
+The saved configuration was also reviewed with:
+
+```cisco
+show startup-config
+```
+
+This confirmed that the core startup configuration was available after the cleanup.
+
+### 7.6 Configuration Persistence
+
+The final configuration persistence review was completed on all three switches.
+
+| Device | Verification | Result |
+|---|---|---|
+| HT-SW-CORE01 | `show startup-config` and successful save | Confirmed |
+| HT-SW-ACC01 | `show startup-config` | Confirmed |
+| HT-SW-ACC02 | `show startup-config` and successful save | Confirmed |
+
+The core switch configuration was saved again after removing the unused ACL.
+
+### 7.7 Final Security Assessment
+
+The following controls were implemented and functionally validated:
+
+- Inter-VLAN traffic restrictions.
+- DHCP access from user VLANs.
+- DNS access to HT-DC01.
+- HTTP and HTTPS access to HT-APP01.
+- Management network isolation from VLAN20 and VLAN30.
+- SSH version 2 on all three switches.
+- Local authentication and privilege level 15.
+- VTY access restricted to VLAN 10.
+- Telnet disabled on VTY lines.
+- Trunk links carrying the required VLANs.
+- Removal of the unused ACL.
+- Configuration persistence on all three switches.
+
+**Stage 06 status:** ACL implementation, management network segmentation, SSH configuration and switch configuration persistence have been implemented and functionally validated.
+
+Repository synchronization remains the final documentation closeout activity.
+
+## 8. Project Closeout Checklist
+
+- [x] Implement ACLs on VLAN10, VLAN20 and VLAN30.
+- [x] Validate DHCP traffic through the ACLs.
+- [x] Validate DNS access from VLAN20 and VLAN30.
+- [x] Validate HTTP and HTTPS access to HT-APP01.
+- [x] Validate inter-VLAN restrictions.
+- [x] Validate management network access restrictions.
+- [x] Configure SSH version 2 on the core and access switches.
+- [x] Validate SSH login from PC3 to all three switches.
+- [x] Confirm privilege level 15.
+- [x] Remove the unused ACL `ACL_VALN30_IN`.
+- [x] Validate trunk links and allowed VLANs.
+- [x] Confirm final startup-config persistence on all three switches.
+- [ ] Commit and push final documentation to GitHub.
